@@ -1,1 +1,185 @@
+/* =====================================================================
+ ADVANCED SQL PORTFOLIO | SUPERMARKET BUSINESS ANALYTICS
+ Engine: DuckDB | Source: supermarket_large_dataset.csv
+ Skills: CTEs, window functions, LAG, moving averages, cohort retention,
+         conditional aggregation, ranking, self-joins, customer concentration.
+ Purpose: Demonstrate advanced analytical SQL for employer review.
+ Notes: Each row is a transaction line item. Basket IDs must be validated
+ before treating them as distinct visits. No findings are claimed here.
+ Run from the directory containing the CSV. Rerunning replaces sales.
+ ===================================================================== */
+
+-- STEP 1 | Ingest the source CSV and preserve completed transactions in a view.
+-- read_csv_auto infers types; sample_size=-1 inspects all available rows.
+CREATE OR REPLACE TABLE sales AS
+SELECT * FROM read_csv_auto('supermarket_large_dataset.csv', sample_size=-1);
+CREATE OR REPLACE VIEW completed AS
+SELECT * FROM sales WHERE payment_status='Completed';
+
+/* STEP 2 | Month-over-month revenue growth with LAG.
+   Business question: Which months increased or decreased from the prior month?
+   The CTE aggregates line items first; LAG accesses prior observed month.
+   Missing calendar months are not inserted, so gaps require investigation.
+   NULLIF protects against division by zero. */
+WITH monthly AS (
+ SELECT DATE_TRUNC('month',transaction_date) AS month,
+        SUM(net_sales) AS revenue
+ FROM completed GROUP BY 1
+), comparison AS (
+ SELECT month,revenue,LAG(revenue) OVER (ORDER BY month) AS previous_revenue
+ FROM monthly
+)
+SELECT month,ROUND(revenue,2) AS revenue,
+       ROUND(previous_revenue,2) AS previous_revenue,
+       ROUND(100.0*(revenue-previous_revenue)/NULLIF(previous_revenue,0),2)
+         AS month_over_month_growth_pct
+FROM comparison ORDER BY month;
+
+/* STEP 3 | Rolling three-month revenue and cumulative revenue.
+   Business question: Is the revenue trend strengthening over time?
+   ROWS BETWEEN 2 PRECEDING AND CURRENT ROW uses three observed months,
+   not necessarily three consecutive calendar months if dates are missing. */
+WITH monthly AS (
+ SELECT DATE_TRUNC('month',transaction_date) AS month,
+        SUM(net_sales) AS revenue FROM completed GROUP BY 1
+)
+SELECT month,ROUND(revenue,2) AS revenue,
+       ROUND(AVG(revenue) OVER (ORDER BY month ROWS BETWEEN 2 PRECEDING
+                 AND CURRENT ROW),2) AS rolling_3_month_avg,
+       ROUND(SUM(revenue) OVER (ORDER BY month ROWS BETWEEN UNBOUNDED PRECEDING
+                 AND CURRENT ROW),2) AS cumulative_revenue
+FROM monthly ORDER BY month;
+
+/* STEP 4 | Rank product categories within each store.
+   Business question: Which categories contribute most to each store?
+   DENSE_RANK handles tied revenues without gaps; QUALIFY keeps top three.
+   Store/category revenue is aggregated before applying the window rank. */
+WITH store_category AS (
+ SELECT store_id,product_category,SUM(net_sales) AS revenue
+ FROM completed GROUP BY 1,2
+)
+SELECT store_id,product_category,ROUND(revenue,2) AS revenue,
+       DENSE_RANK() OVER (PARTITION BY store_id ORDER BY revenue DESC) AS category_rank
+FROM store_category
+QUALIFY DENSE_RANK() OVER (PARTITION BY store_id ORDER BY revenue DESC) <= 3
+ORDER BY store_id,category_rank,product_category;
+
+/* STEP 5 | Customer lifetime value and share of total revenue.
+   Business question: How concentrated is revenue among customers?
+   This is historical observed spend, not predicted future lifetime value.
+   The window denominator totals customer revenue after aggregation. */
+WITH customer_sales AS (
+ SELECT customer_id,SUM(net_sales) AS revenue,COUNT(*) AS line_items
+ FROM completed WHERE customer_id IS NOT NULL GROUP BY customer_id
+)
+SELECT customer_id,line_items,ROUND(revenue,2) AS historical_spend,
+       ROUND(100.0*revenue/NULLIF(SUM(revenue) OVER (),0),3) AS revenue_share_pct,
+       ROW_NUMBER() OVER (ORDER BY revenue DESC,customer_id) AS spend_rank
+FROM customer_sales ORDER BY spend_rank LIMIT 25;
+
+/* STEP 6 | Cohort retention by first observed purchase month.
+   Business question: What share of each acquisition cohort returns in later months?
+   COUNT(DISTINCT customer_id) avoids duplicate line items within a month.
+   Retention is observed customer activity, not subscription retention.
+   DATE_DIFF('month',...) measures calendar-month offsets. */
+WITH activity AS (
+ SELECT DISTINCT customer_id,CAST(DATE_TRUNC('month',transaction_date) AS DATE) AS activity_month
+ FROM completed WHERE customer_id IS NOT NULL AND transaction_date IS NOT NULL
+), cohorts AS (
+ SELECT customer_id,MIN(activity_month) AS cohort_month FROM activity GROUP BY 1
+), cohort_activity AS (
+ SELECT c.cohort_month,DATE_DIFF('month',c.cohort_month,a.activity_month) AS month_number,
+        COUNT(DISTINCT a.customer_id) AS active_customers
+ FROM activity a JOIN cohorts c USING (customer_id) GROUP BY 1,2
+), sizes AS (
+ SELECT cohort_month,active_customers AS cohort_size
+ FROM cohort_activity WHERE month_number=0
+)
+SELECT ca.cohort_month,ca.month_number,s.cohort_size,ca.active_customers,
+       ROUND(100.0*ca.active_customers/NULLIF(s.cohort_size,0),2) AS retention_pct
+FROM cohort_activity ca JOIN sizes s USING (cohort_month)
+WHERE ca.month_number BETWEEN 0 AND 12
+ORDER BY ca.cohort_month,ca.month_number;
+
+/* STEP 7 | Customer purchase gaps using LAG.
+   Business question: How long do customers wait between active purchase dates?
+   DISTINCT customer/day prevents multiple line items on the same day from
+   counting as separate purchase days. This is not basket-level frequency. */
+WITH days AS (
+ SELECT DISTINCT customer_id,CAST(transaction_date AS DATE) AS purchase_date
+ FROM completed WHERE customer_id IS NOT NULL AND transaction_date IS NOT NULL
+), intervals AS (
+ SELECT customer_id,purchase_date,
+        LAG(purchase_date) OVER (PARTITION BY customer_id ORDER BY purchase_date) AS prior_date
+ FROM days
+)
+SELECT customer_id,COUNT(*) FILTER (WHERE prior_date IS NOT NULL) AS observed_gaps,
+       ROUND(AVG(DATE_DIFF('day',prior_date,purchase_date)),2) AS avg_days_between_purchase_dates
+FROM intervals GROUP BY customer_id
+HAVING COUNT(*) FILTER (WHERE prior_date IS NOT NULL) > 0
+ORDER BY avg_days_between_purchase_dates DESC LIMIT 25;
+
+/* STEP 8 | Pareto-style cumulative revenue concentration by product.
+   Business question: How much revenue is accounted for by top-ranked products?
+   Running revenue is divided by overall product revenue; rank ties are
+   broken deterministically using product_id. */
+WITH product_sales AS (
+ SELECT product_id,SUM(net_sales) AS revenue FROM completed
+ WHERE product_id IS NOT NULL GROUP BY product_id
+), ranked AS (
+ SELECT product_id,revenue,
+        ROW_NUMBER() OVER (ORDER BY revenue DESC,product_id) AS product_rank,
+        SUM(revenue) OVER (ORDER BY revenue DESC,product_id
+          ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_revenue,
+        SUM(revenue) OVER () AS total_revenue
+ FROM product_sales
+)
+SELECT product_id,product_rank,ROUND(revenue,2) AS revenue,
+       ROUND(100.0*running_revenue/NULLIF(total_revenue,0),2) AS cumulative_revenue_pct
+FROM ranked ORDER BY product_rank LIMIT 100;
+
+/* STEP 9 | Same-basket category pairs, using a composite basket key.
+   Business question: Which categories co-occur in the same store/date/basket?
+   IMPORTANT: Validate basket_id uniqueness and semantics before interpretation.
+   If basket IDs are shared across customers, customer_id helps disambiguate.
+   This reports co-occurrence counts, not causal relationships. */
+WITH basket_categories AS (
+ SELECT DISTINCT store_id,CAST(transaction_date AS DATE) AS sale_date,
+        basket_id,customer_id,product_category
+ FROM completed
+ WHERE basket_id IS NOT NULL AND customer_id IS NOT NULL
+   AND transaction_date IS NOT NULL AND product_category IS NOT NULL
+), pairs AS (
+ SELECT a.product_category AS category_a,b.product_category AS category_b,
+        COUNT(*) AS basket_count
+ FROM basket_categories a JOIN basket_categories b
+   ON a.store_id=b.store_id AND a.sale_date=b.sale_date
+  AND a.basket_id=b.basket_id AND a.customer_id=b.customer_id
+  AND a.product_category < b.product_category
+ GROUP BY 1,2
+)
+SELECT * FROM pairs ORDER BY basket_count DESC,category_a,category_b LIMIT 20;
+
+/* STEP 10 | Gross margin contribution by category.
+   Business question: Which categories generate profit dollars and strong margins?
+   Gross profit excludes operating costs. NULLIF handles zero net sales. */
+WITH category_financials AS (
+ SELECT product_category,SUM(net_sales) AS revenue,
+        SUM(cost_of_goods_sold) AS cogs,SUM(gross_profit) AS gross_profit
+ FROM completed GROUP BY 1
+)
+SELECT product_category,ROUND(revenue,2) AS revenue,
+       ROUND(cogs,2) AS cogs,ROUND(gross_profit,2) AS gross_profit,
+       ROUND(100.0*gross_profit/NULLIF(revenue,0),2) AS gross_margin_pct,
+       ROUND(100.0*gross_profit/NULLIF(SUM(gross_profit) OVER (),0),2)
+         AS share_of_total_gross_profit_pct
+FROM category_financials ORDER BY gross_profit DESC;
+
+/* PORTFOLIO SUMMARY
+   Techniques: layered CTEs, analytic windows, QUALIFY, DENSE_RANK,
+   ROW_NUMBER, LAG, rolling frames, self-joins, distinct cohort analysis,
+   conditional aggregation and safe financial ratios.
+   Suggested next steps: validate basket keys, fill missing calendar months,
+   test data quality and compare observed results with a dashboard.
+*/
 
