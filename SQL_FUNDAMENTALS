@@ -1,1 +1,44 @@
+/* SUPERMARKET SALES AND CUSTOMER ANALYTICS | DuckDB SQL
+   Source: supermarket_large_dataset.csv
+   Run in DuckDB from the directory containing the CSV.
+   Each row is assumed to be a transaction line item.
+   Queries describe methods; no actual results are asserted.
+*/
+-- PURPOSE: Demonstrate core SQL retrieval, filters, grouping, sorting and aggregation.
+-- STEP 1: Load source data. This replaces the table on reruns; preserve raw data separately if needed.
+CREATE OR REPLACE TABLE sales AS
+SELECT * FROM read_csv_auto('supermarket_large_dataset.csv', sample_size = -1);
+
+-- STEP 2: Define finalized transactions for business metrics.
+CREATE OR REPLACE VIEW completed AS
+SELECT * FROM sales WHERE payment_status = 'Completed';
+
+-- STEP 3: Preview ten rows to understand column names and example values.
+SELECT * FROM sales LIMIT 10;
+
+-- STEP 4: Select relevant fields; DISTINCT lists available transaction statuses.
+SELECT DISTINCT payment_status FROM sales ORDER BY payment_status;
+
+-- STEP 5: Filter to completed sales with positive quantity; LIMIT keeps the preview manageable.
+SELECT customer_id, product_category, quantity, net_sales
+FROM completed WHERE quantity > 0 LIMIT 20;
+
+-- STEP 6: COUNT and DISTINCT quantify dataset coverage; MIN/MAX show date boundaries.
+SELECT COUNT(*) AS line_items, COUNT(DISTINCT customer_id) AS customers,
+       COUNT(DISTINCT product_id) AS products, COUNT(DISTINCT store_id) AS stores,
+       MIN(transaction_date) AS first_date, MAX(transaction_date) AS last_date
+FROM sales;
+
+-- STEP 7: GROUP BY aggregates completed units and revenue by category.
+-- ORDER BY and LIMIT identify the top ten categories by net sales.
+SELECT product_category, SUM(quantity) AS units,
+       ROUND(SUM(net_sales),2) AS net_sales
+FROM completed GROUP BY product_category ORDER BY net_sales DESC LIMIT 10;
+
+-- STEP 8: CASE creates an illustrative sales-size classification for each line item.
+-- Thresholds are analyst-defined examples, not business-approved segments.
+SELECT customer_id, net_sales,
+       CASE WHEN net_sales >= 100 THEN 'High'
+            WHEN net_sales >= 25 THEN 'Medium' ELSE 'Low' END AS sale_size
+FROM completed LIMIT 20;
 
