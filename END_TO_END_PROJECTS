@@ -1,0 +1,126 @@
+/* SUPERMARKET SALES AND CUSTOMER ANALYTICS | DuckDB SQL
+   Source: supermarket_large_dataset.csv
+   Run in DuckDB from the directory containing the CSV.
+   Each row is assumed to be a transaction line item.
+   Queries describe methods; no actual results are asserted.
+*/
+-- PURPOSE: Reproducible workflow from loading to customer and financial analysis.
+-- NOTE: This script includes analytical assumptions, not validated findings.
+-- STEP 1: Load source data. This replaces the table on reruns; preserve raw data separately if needed.
+CREATE OR REPLACE TABLE sales AS
+SELECT * FROM read_csv_auto('supermarket_large_dataset.csv', sample_size = -1);
+
+-- STEP 2: Define finalized transactions for business metrics.
+CREATE OR REPLACE VIEW completed AS
+SELECT * FROM sales WHERE payment_status = 'Completed';
+
+-- STEP 3: Build RFM customer metrics from completed sales.
+-- Recency uses the latest observed transaction, not today's date.
+-- Frequency counts LINE ITEMS, not distinct purchases or visits.
+-- NTILE ranks spending into quartiles; thresholds are illustrative.
+CREATE OR REPLACE TABLE rfm AS
+WITH base AS (
+ SELECT customer_id,
+        DATE_DIFF('day', MAX(transaction_date),
+                  (SELECT MAX(transaction_date) FROM completed)) AS recency,
+        COUNT(*) AS frequency, SUM(net_sales) AS monetary
+ FROM completed WHERE customer_id IS NOT NULL GROUP BY customer_id
+)
+SELECT *, NTILE(4) OVER (ORDER BY monetary,customer_id) AS value_quartile,
+       CASE WHEN recency <= 180 AND frequency >= 3 THEN 'Loyal'
+            WHEN recency <= 180 AND frequency = 2 THEN 'Developing'
+            WHEN recency <= 180 THEN 'Recent one-time'
+            WHEN frequency >= 2 THEN 'At risk repeat'
+            ELSE 'Lapsed one-time' END AS segment
+FROM base;
+
+-- STEP 4: Summarize customer segments by recency, line frequency and spend.
+SELECT segment, COUNT(*) AS customers, ROUND(AVG(recency)) AS avg_recency_days,
+       ROUND(AVG(frequency),2) AS avg_line_items,
+       ROUND(AVG(monetary),2) AS avg_spend
+FROM rfm GROUP BY segment ORDER BY avg_spend DESC;
+
+-- STEP 5: Estimate observed 180-day inactivity by prior line-item count.
+-- Churn here means no later observed completed transactions, not permanent loss.
+WITH cutoff AS (SELECT MAX(transaction_date)-INTERVAL 180 DAY AS d FROM completed),
+history AS (
+ SELECT customer_id,
+        COUNT(*) FILTER (WHERE transaction_date <= d) AS past_purchases,
+        COUNT(*) FILTER (WHERE transaction_date > d) AS later_purchases
+ FROM completed CROSS JOIN cutoff GROUP BY customer_id
+)
+SELECT LEAST(past_purchases,4) AS past_lines_capped_at_4,
+       COUNT(*) AS customers,
+       ROUND(100.0*AVG(CASE WHEN later_purchases=0 THEN 1 ELSE 0 END),1) AS churn_percent
+FROM history WHERE past_purchases > 0 GROUP BY 1 ORDER BY 1;
+
+-- STEP 6: Identify high-spending customers inactive for over 180 days.
+-- This is a prioritization list, not a predicted return probability.
+SELECT customer_id, recency, frequency, ROUND(monetary,2) AS monetary
+FROM rfm WHERE recency > 180 AND value_quartile=4
+ORDER BY monetary DESC LIMIT 20;
+
+-- STEP 7: Estimate customer-level category affinity across their entire history.
+-- This is NOT same-basket analysis. Support, confidence and lift are descriptive.
+WITH items AS (
+ SELECT DISTINCT customer_id, product_category FROM completed
+ WHERE customer_id IS NOT NULL AND product_category IS NOT NULL
+), total AS (SELECT COUNT(DISTINCT customer_id) AS n FROM items),
+singles AS (SELECT product_category,COUNT(*) AS c FROM items GROUP BY 1),
+pairs AS (
+ SELECT a.product_category AS category_a,b.product_category AS category_b,
+        COUNT(*) AS both_count
+ FROM items a JOIN items b ON a.customer_id=b.customer_id
+                         AND a.product_category < b.product_category
+ GROUP BY 1,2 HAVING COUNT(*) >= 100
+)
+SELECT p.category_a,p.category_b,p.both_count,
+       ROUND(1.0*p.both_count/NULLIF(t.n,0),4) AS support,
+       ROUND(1.0*p.both_count/NULLIF(sa.c,0),4) AS confidence_a_to_b,
+       ROUND(1.0*p.both_count*t.n/NULLIF(sa.c*sb.c,0),3) AS lift
+FROM pairs p JOIN singles sa ON sa.product_category=p.category_a
+JOIN singles sb ON sb.product_category=p.category_b
+CROSS JOIN total t ORDER BY lift DESC LIMIT 20;
+
+-- STEP 8: Produce a simple six-month seasonal projection.
+-- Requires 24 consecutive, complete months; no missing months and nonzero bases.
+-- Uses last-year matching months scaled by latest/prior 12-month growth.
+-- It is not a statistical forecast or confidence interval.
+WITH monthly AS (
+ SELECT DATE_TRUNC('month',transaction_date) AS month,
+        SUM(net_sales) AS net_sales,SUM(quantity) AS units
+ FROM completed GROUP BY 1
+), ranked AS (
+ SELECT *,ROW_NUMBER() OVER (ORDER BY month DESC) AS months_ago FROM monthly
+), growth AS (
+ SELECT SUM(net_sales) FILTER (WHERE months_ago <= 12)*1.0 /
+          NULLIF(SUM(net_sales) FILTER (WHERE months_ago BETWEEN 13 AND 24),0) AS sales_g,
+        SUM(units) FILTER (WHERE months_ago <= 12)*1.0 /
+          NULLIF(SUM(units) FILTER (WHERE months_ago BETWEEN 13 AND 24),0) AS units_g
+ FROM ranked
+)
+SELECT CAST(r.month+INTERVAL 1 YEAR AS DATE) AS forecast_month,
+       ROUND(r.net_sales*g.sales_g,2) AS forecast_sales,
+       ROUND(r.units*g.units_g,2) AS forecast_units
+FROM ranked r CROSS JOIN growth g
+WHERE r.months_ago BETWEEN 7 AND 12
+  AND (SELECT COUNT(*) FROM ranked) >= 24
+ORDER BY forecast_month;
+
+-- STEP 9: Financial reporting by month with safe margin denominators.
+SELECT DATE_TRUNC('month',transaction_date) AS month,
+       ROUND(SUM(net_sales),2) AS revenue,
+       ROUND(SUM(cost_of_goods_sold),2) AS cogs,
+       ROUND(SUM(gross_profit),2) AS gross_profit,
+       ROUND(100.0*SUM(gross_profit)/NULLIF(SUM(net_sales),0),2) AS margin_percent
+FROM completed GROUP BY 1 ORDER BY 1;
+
+-- STEP 10: Rank categories by gross profit for assortment and cost review.
+SELECT product_category,ROUND(SUM(gross_profit),2) AS gross_profit,
+       ROUND(100.0*SUM(gross_profit)/NULLIF(SUM(net_sales),0),2) AS margin_percent,
+       RANK() OVER (ORDER BY SUM(gross_profit) DESC) AS profit_rank
+FROM completed GROUP BY 1 ORDER BY profit_rank;
+
+-- NEXT STEPS: Validate keys, check incomplete months, backtest forecasts,
+-- distinguish baskets from line items, and visualize validated outputs.
+
