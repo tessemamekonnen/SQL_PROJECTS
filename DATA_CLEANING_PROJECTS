@@ -1,1 +1,64 @@
 
+/* SUPERMARKET SALES AND CUSTOMER ANALYTICS | DuckDB SQL
+   Source: supermarket_large_dataset.csv
+   Run in DuckDB from the directory containing the CSV.
+   Each row is assumed to be a transaction line item.
+   Queries describe methods; no actual results are asserted.
+*/
+-- PURPOSE: Profile raw data and demonstrate safe cleaning checks.
+-- These queries do not overwrite or delete source rows.
+-- STEP 1: Load source data. This replaces the table on reruns; preserve raw data separately if needed.
+CREATE OR REPLACE TABLE sales AS
+SELECT * FROM read_csv_auto('supermarket_large_dataset.csv', sample_size = -1);
+
+-- STEP 2: Define finalized transactions for business metrics.
+CREATE OR REPLACE VIEW completed AS
+SELECT * FROM sales WHERE payment_status = 'Completed';
+
+-- STEP 3: Check missing identifiers, dates, quantities and financial fields.
+SELECT COUNT(*) AS total_rows,
+       COUNT(*) FILTER (WHERE customer_id IS NULL) AS missing_customer_id,
+       COUNT(*) FILTER (WHERE product_id IS NULL) AS missing_product_id,
+       COUNT(*) FILTER (WHERE transaction_date IS NULL) AS missing_date,
+       COUNT(*) FILTER (WHERE quantity IS NULL) AS missing_quantity,
+       COUNT(*) FILTER (WHERE net_sales IS NULL) AS missing_net_sales
+FROM sales;
+
+-- STEP 4: Find exact duplicate records across all columns.
+-- GROUP BY ALL groups on each selected column; review duplicates before removal.
+SELECT *, COUNT(*) AS duplicate_count FROM sales
+GROUP BY ALL HAVING COUNT(*) > 1 ORDER BY duplicate_count DESC LIMIT 50;
+
+-- STEP 5: Flag implausible numeric values for manual review.
+-- Negative sales can be legitimate returns; do not automatically delete them.
+SELECT * FROM sales
+WHERE quantity <= 0 OR cost_of_goods_sold < 0 OR net_sales < 0
+   OR discount_percent < 0 OR discount_percent > 100;
+
+-- STEP 6: Validate gross profit arithmetic using a small rounding tolerance.
+-- Investigate mismatches; avoid silently changing financial values.
+SELECT customer_id, product_id, net_sales, cost_of_goods_sold, gross_profit,
+       net_sales - cost_of_goods_sold AS calculated_gross_profit
+FROM sales
+WHERE net_sales IS NOT NULL AND cost_of_goods_sold IS NOT NULL
+  AND gross_profit IS NOT NULL
+  AND ABS(gross_profit - (net_sales - cost_of_goods_sold)) > 0.01;
+
+-- STEP 7: Identify basket IDs used by multiple customers.
+-- If basket IDs are reused by store/date, validate a composite transaction key.
+SELECT basket_id, COUNT(DISTINCT customer_id) AS distinct_customers
+FROM sales WHERE basket_id IS NOT NULL
+GROUP BY basket_id HAVING COUNT(DISTINCT customer_id) > 1
+ORDER BY distinct_customers DESC;
+
+-- STEP 8: Create a non-destructive analysis-ready view.
+-- Only basic required-field checks are applied; business-specific rules may differ.
+CREATE OR REPLACE VIEW sales_validated AS
+SELECT * FROM sales
+WHERE transaction_date IS NOT NULL AND customer_id IS NOT NULL
+  AND product_id IS NOT NULL AND quantity IS NOT NULL
+  AND net_sales IS NOT NULL;
+
+-- STEP 9: Compare raw and validated row counts to audit exclusions.
+SELECT (SELECT COUNT(*) FROM sales) AS raw_rows,
+       (SELECT COUNT(*) FROM sales_validated) AS validated_rows;
