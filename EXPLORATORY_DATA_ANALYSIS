@@ -1,1 +1,52 @@
+/* SUPERMARKET SALES AND CUSTOMER ANALYTICS | DuckDB SQL
+   Source: supermarket_large_dataset.csv
+   Run in DuckDB from the directory containing the CSV.
+   Each row is assumed to be a transaction line item.
+   Queries describe methods; no actual results are asserted.
+*/
+-- PURPOSE: Explore sales patterns, customer coverage, discounts and margins.
+-- STEP 1: Load source data. This replaces the table on reruns; preserve raw data separately if needed.
+CREATE OR REPLACE TABLE sales AS
+SELECT * FROM read_csv_auto('supermarket_large_dataset.csv', sample_size = -1);
+
+-- STEP 2: Define finalized transactions for business metrics.
+CREATE OR REPLACE VIEW completed AS
+SELECT * FROM sales WHERE payment_status = 'Completed';
+
+-- STEP 3: Profile volume, customer/product/store coverage, and observation period.
+SELECT COUNT(*) AS line_items, COUNT(DISTINCT customer_id) AS customers,
+       COUNT(DISTINCT product_id) AS products, COUNT(DISTINCT store_id) AS stores,
+       MIN(transaction_date) AS first_date, MAX(transaction_date) AS last_date
+FROM sales;
+
+-- STEP 4: Rank ten categories by completed revenue and units.
+SELECT product_category, SUM(quantity) AS units, ROUND(SUM(net_sales),2) AS revenue
+FROM completed GROUP BY product_category ORDER BY revenue DESC LIMIT 10;
+
+-- STEP 5: Track completed monthly revenue, costs and gross margin.
+-- NULLIF avoids division by zero; gross profit is not net income.
+SELECT DATE_TRUNC('month',transaction_date) AS month,
+       ROUND(SUM(net_sales),2) AS revenue,
+       ROUND(SUM(cost_of_goods_sold),2) AS cogs,
+       ROUND(SUM(gross_profit),2) AS gross_profit,
+       ROUND(100.0*SUM(gross_profit)/NULLIF(SUM(net_sales),0),2) AS margin_percent
+FROM completed GROUP BY 1 ORDER BY 1;
+
+-- STEP 6: Compare units and margin across observed discount percentages.
+-- These are associations, not proof that discounts caused demand changes.
+SELECT discount_percent, COUNT(*) AS line_items,
+       ROUND(AVG(quantity),2) AS avg_units,
+       ROUND(100.0*SUM(gross_profit)/NULLIF(SUM(net_sales),0),2) AS margin_percent
+FROM completed GROUP BY 1 ORDER BY 1;
+
+-- STEP 7: Rank categories by total gross profit using a window function.
+SELECT product_category, ROUND(SUM(gross_profit),2) AS gross_profit,
+       ROUND(100.0*SUM(gross_profit)/NULLIF(SUM(net_sales),0),2) AS margin_percent,
+       RANK() OVER (ORDER BY SUM(gross_profit) DESC) AS profit_rank
+FROM completed GROUP BY 1 ORDER BY profit_rank;
+
+-- STEP 8: Compare completed activity by store for operational review.
+SELECT store_id, COUNT(*) AS line_items, SUM(quantity) AS units,
+       ROUND(SUM(net_sales),2) AS revenue
+FROM completed GROUP BY store_id ORDER BY revenue DESC;
 
